@@ -42,8 +42,10 @@ The ``_perf`` contract a pipeline must populate on each generation:
     }
 
 ``compile_curve`` is required: it is the only thing that can show a decode loop
-recompiling per token, which the aggregate check misses if warmup absorbed it.
-Reading it needs torch-xla's counters, so the per-model wiring records it.
+recompiling per token rather than settling onto one graph. It is asserted on the
+last *warmup* pass -- on the measured pass the aggregate ``CompileTime`` check
+already forces it flat, so it could never fail there. Reading it needs torch-xla's
+counters, so the per-model wiring records it.
 
 Stage times are wall time around a forward plus its XLA sync. Pipelines are
 expected to place modules on device once and leave them there, so a stage time is
@@ -69,8 +71,14 @@ xr.set_device_type("TT")
 
 MODULE_EXPORT_PATH = "modules"
 
-# Full generations run before the measured pass. See the loop in
-# benchmark_tts_torch_xla for why one is not enough.
+# Full generations run before the measured pass. Two is a structural minimum, not
+# a tuned constant: pass 1 both *creates* the reused state (the KV cache) and runs
+# against it, so it is the only pass whose entry conditions differ from its exit
+# conditions. Its decode graphs take freshly-uploaded host buffers; by pass 2 those
+# same buffers are outputs of pass 1's own graphs, which is a different HLO at the
+# same shapes and so compiles again. Pass 2 is therefore the first pass whose input
+# signature matches pass 3's. Do not lower this while the pipeline reuses a buffer
+# across runs.
 WARMUP_PASSES = 2
 
 # Minimum share of wall time the measured stages must account for. Below this the
@@ -222,16 +230,22 @@ def benchmark_tts_torch_xla(
     pipeline, generate_fn = build_pipeline_fn(options)
 
     # Warmup: full syntheses at the shapes the measured pass reuses. Two passes,
-    # not one -- measured on XTTS-v2, pass 1 compiles the graphs, pass 2 compiles a
-    # few more once buffers are in their steady state, pass 3 onward is flat.
+    # not one -- pass 1 compiles the graphs, pass 2 compiles a few more once the
+    # reused buffers reach their steady state, pass 3 onward is flat. See
+    # WARMUP_PASSES for why that is structural rather than a tuned number.
     pass_tokens = []
+    last_warmup_curve = None
+    last_warmup_wav = None
     for i in range(WARMUP_PASSES):
         print(f"Starting warmup pass {i + 1}/{WARMUP_PASSES} (includes compile)...")
         warmup_start = time.perf_counter()
-        generate_fn(text, max_audio_tokens)
+        last_warmup_wav = generate_fn(text, max_audio_tokens)
         warmup_time = time.perf_counter() - warmup_start
         warmup_tokens = len(pipeline._perf["steps"])
         pass_tokens.append(warmup_tokens)
+        # Kept per pass so the *last* warmup curve can be checked below; the
+        # measured pass cannot show this, see assert_decode_graph_reused.
+        last_warmup_curve = list(pipeline._perf.get("compile_curve") or [])
         print(
             f"Warmup pass {i + 1}/{WARMUP_PASSES}: {warmup_time:.3f}s "
             f"({warmup_tokens} audio tokens, cumulative compiles={compile_count()})"
@@ -240,12 +254,20 @@ def benchmark_tts_torch_xla(
 
     # The pipeline owns the length; the harness only checks it held steady. A drift
     # reshapes the vocoder/latents stages and would surface as a recompile later.
+    # Note this cannot fail while the pipeline pins the length (stop_early=False);
+    # it guards a pipeline that stops on its own token. The real cross-run check is
+    # the waveform comparison after the measured pass.
     assert len(set(pass_tokens)) == 1, (
         f"the pipeline generated a different number of audio tokens across warmup "
         f"passes ({pass_tokens}) for the same text and max_audio_tokens; the "
         f"length-shaped stages will recompile. The pipeline must make the length "
         f"depend only on its config (for XTTS-v2, XTTSConfig.stop_early=False)."
     )
+
+    # The decode loop must already be reusing one graph by the end of warmup. This
+    # is the only place the check can bite: assert_no_recompiles below forces the
+    # measured pass's curve flat, so checking it there can never fail.
+    assert_decode_graph_reused(last_warmup_curve)
 
     # Measured pass (steady-state): every forward must be a cache hit. This is the
     # pass whose audio is saved and whose timing is reported.
@@ -265,7 +287,28 @@ def benchmark_tts_torch_xla(
         f"{pass_tokens[0]} in warmup; the reported throughput is not describing "
         f"the same work the warmed-up graphs were compiled for"
     )
+    # Wiring check: the per-model layer must actually have recorded a curve. It
+    # cannot detect recompilation here -- assert_no_recompiles already guarantees
+    # this pass's curve is flat -- so the real check runs on warmup, above.
     assert_decode_graph_reused(perf.get("compile_curve"))
+
+    # Cross-run correctness of the reused KV cache. Sampling is re-seeded from
+    # config.seed on every run, so with the same text and token budget the measured
+    # pass must reproduce the warmup output exactly. A mismatch means stale K/V
+    # leaked past the reset write index -- silent corruption no timing check sees.
+    if last_warmup_wav is not None:
+        assert tuple(wav.shape) == tuple(last_warmup_wav.shape), (
+            f"measured waveform {tuple(wav.shape)} differs in shape from the last "
+            f"warmup pass {tuple(last_warmup_wav.shape)}; the reused KV cache is "
+            f"not producing the same generation across runs"
+        )
+        max_dev = (wav.float() - last_warmup_wav.float()).abs().max().item()
+        print(f"| Max |measured - warmup| sample deviation: {max_dev:.3e}")
+        assert max_dev == 0.0, (
+            f"the measured pass produced different audio from the warmup pass "
+            f"(max sample deviation {max_dev:.3e}) despite identical text, token "
+            f"budget and seed; the reused KV cache is leaking state across runs"
+        )
 
     if output_wav_path is not None and save_wav_fn is not None:
         save_wav_fn(wav, output_wav_path)

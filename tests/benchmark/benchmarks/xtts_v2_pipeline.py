@@ -39,7 +39,8 @@ def make_bench_xtts_pipeline_cls():
         A wrapper rather than a forward hook: the stage is already
         ``torch.compile``d, and hooks on a compiled module can invalidate its
         guards and trigger the very recompile this benchmark asserts against. It
-        holds no parameters, so it does not disturb the placement from ``setup()``.
+        adds no parameters of its own and never moves ``inner``, so the placement
+        from ``setup()`` is preserved.
         """
 
         def __init__(self, inner, record):
